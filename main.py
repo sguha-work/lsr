@@ -58,44 +58,43 @@ def find_ffmpeg():
 
 def get_audio_devices():
 	"""
-	Try to determine active microphone and speaker names.
-	1) Prefer using sounddevice (PortAudio) if available.
-	2) Fallbacks:
-	   - Linux: use `pactl info` to read Default Source/Sink.
-	   - Windows: parse ffmpeg dshow device list (stderr).
-	   - macOS: parse ffmpeg avfoundation device list (stderr).
-	Returns (mic_name, speaker_name).
+	Detect available microphones and speakers.
+	Returns (mic_list, speaker_list).
 	"""
 	system = platform.system()
+	mic_list = []
+	speaker_list = []
 
 	# 1) Try sounddevice (cross-platform, uses PortAudio)
 	try:
 		import sounddevice as sd
 		devs = sd.query_devices()
-		default = sd.default.device  # may be int or (in, out)
-		if default is None:
-			raise RuntimeError("sounddevice has no default device")
-		if isinstance(default, (tuple, list)):
-			in_id, out_id = default
-		else:
-			in_id = default
-			out_id = default
-		mic = devs[in_id]['name'] if in_id is not None and 0 <= in_id < len(devs) else "Unknown Microphone"
-		speaker = devs[out_id]['name'] if out_id is not None and 0 <= out_id < len(devs) else "Unknown Speaker"
-		return mic, speaker
+		for i, d in enumerate(devs):
+			if d['max_input_channels'] > 0:
+				mic_list.append(d['name'])
+			if d['max_output_channels'] > 0:
+				speaker_list.append(d['name'])
+		# fallback to default if none found
+		if not mic_list:
+			mic_list = ["Unknown Microphone"]
+		if not speaker_list:
+			speaker_list = ["Unknown Speaker"]
+		return mic_list, speaker_list
 	except Exception:
-		# Fall through to OS-specific methods
 		pass
 
 	# 2) Linux: use pactl
 	if system == "Linux":
 		try:
-			out = subprocess.check_output(["pactl", "info"], stderr=subprocess.DEVNULL, text=True)
-			src = re.search(r"Default Source:\s*(.+)", out)
-			sink = re.search(r"Default Sink:\s*(.+)", out)
-			mic = src.group(1).strip() if src else "Unknown Microphone"
-			speaker = sink.group(1).strip() if sink else "Unknown Speaker"
-			return mic, speaker
+			out = subprocess.check_output(["pactl", "list", "sources"], stderr=subprocess.DEVNULL, text=True)
+			mic_list = re.findall(r'Name: (.+)', out)
+			if not mic_list:
+				mic_list = ["Unknown Microphone"]
+			out2 = subprocess.check_output(["pactl", "list", "sinks"], stderr=subprocess.DEVNULL, text=True)
+			speaker_list = re.findall(r'Name: (.+)', out2)
+			if not speaker_list:
+				speaker_list = ["Unknown Speaker"]
+			return mic_list, speaker_list
 		except Exception:
 			pass
 
@@ -115,16 +114,21 @@ def get_audio_devices():
 					collect = True
 					continue
 				if collect:
-					# empty line or next section breaks
 					if line.strip() == "" or "DirectShow video devices" in line:
 						break
 					m = re.search(r'"(.+)"', line)
 					if m:
 						audio_devices.append(m.group(1))
-			mic = audio_devices[0] if audio_devices else "Unknown Microphone"
-			# prefer virtual-audio-capturer if present as speaker
-			speaker = next((d for d in audio_devices if "virtual-audio-capturer" in d.lower()), (audio_devices[0] if audio_devices else "Unknown Speaker"))
-			return mic, speaker
+			if audio_devices:
+				mic_list = audio_devices
+				# prefer virtual-audio-capturer for speaker
+				speaker_list = [d for d in audio_devices if "virtual-audio-capturer" in d.lower()]
+				if not speaker_list:
+					speaker_list = audio_devices
+			else:
+				mic_list = ["Unknown Microphone"]
+				speaker_list = ["Unknown Speaker"]
+			return mic_list, speaker_list
 		except Exception:
 			pass
 
@@ -146,23 +150,44 @@ def get_audio_devices():
 				if collect:
 					if line.strip() == "":
 						break
-					# lines look like: [AVFoundation input device @ 0x7fa...] [0] Built-in Microphone
 					m = re.search(r'\]\s*\[(\d+)\]\s*(.+)$', line)
 					if not m:
-						# fallback simpler parse
 						m = re.search(r'\]\s*(.+)$', line)
 					if m:
 						name = m.group(2).strip() if len(m.groups()) >= 2 else m.group(1).strip()
 						audio_devices.append(name)
-			mic = audio_devices[0] if audio_devices else "Unknown Microphone"
-			# macOS doesn't list an "output" in avfoundation audio devices; reuse mic as best-effort
-			speaker = mic
-			return mic, speaker
+			if audio_devices:
+				mic_list = audio_devices
+				speaker_list = audio_devices  # macOS doesn't list output separately
+			else:
+				mic_list = ["Unknown Microphone"]
+				speaker_list = ["Unknown Speaker"]
+			return mic_list, speaker_list
 		except Exception:
 			pass
 
 	# Last resort
-	return "Unknown Microphone", "Unknown Speaker"
+	return ["Unknown Microphone"], ["Unknown Speaker"]
+
+def choose_device(devices, device_type):
+	"""
+	Prompt user to choose a device from the list.
+	Returns selected device name.
+	"""
+	if len(devices) == 1:
+		return devices[0]
+	print(f"\nMultiple {device_type}s detected. Choose one:")
+	for idx, name in enumerate(devices, 1):
+		print(f"  {idx}: {name}")
+	while True:
+		try:
+			choice = input(f"Select {device_type} [1-{len(devices)}]: ")
+			num = int(choice)
+			if 1 <= num <= len(devices):
+				return devices[num - 1]
+		except Exception:
+			pass
+		print("Invalid selection. Try again.")
 
 def getch():
 	# Cross-platform single-character read (returns a string)
@@ -228,47 +253,64 @@ def record_screen_audio(output_file="recording.mp4", duration=30):
 		print(str(e))
 		return
 
-	# Fetch active microphone and speaker names
-	mic_name, speaker_name = get_audio_devices()
+	# Fetch available microphones and speakers
+	mic_list, speaker_list = get_audio_devices()
 
-	# Display active microphone and speaker names as a table
+	# Choose microphone and speaker if multiple
+	mic_name = choose_device(mic_list, "Microphone")
+	speaker_name = choose_device(speaker_list, "Speaker")
+
+	# Display chosen microphone and speaker as a table
 	table = PrettyTable()
 	table.field_names = ["Device Type", "Device Name"]
-	table.add_row(["Microphone", mic_name])
-	table.add_row(["Speaker", speaker_name])
+	table.add_row(["Selected Microphone", mic_name])
+	table.add_row(["-----------------", "-----------------"])  # Divider row
+	table.add_row(["Selected Speaker", speaker_name])
 	print(table)
 
 	if system == "Windows":
-		# Screen + Microphone + Speaker (Windows WASAPI for system sound)
+		# Use virtual-audio-capturer for speaker if available
+		if "virtual-audio-capturer" not in speaker_name.lower():
+			print("Warning: For speaker/system audio recording, 'virtual-audio-capturer' is recommended. See https://github.com/rdp/screen-capture-recorder-to-video-windows-free")
 		command = [
 			ffmpeg_exe,
 			"-y",
-			"-f", "gdigrab", "-i", "desktop",          # Screen capture
-			"-f", "dshow", "-i", "audio=Microphone",   # Replace with your mic device name if needed
-			"-f", "dshow", "-i", "audio=virtual-audio-capturer",  # Speaker capture (requires virtual audio device)
+			"-f", "gdigrab",
+			"-framerate", "30",
+			"-i", "desktop",
+			"-f", "dshow", "-i", f"audio={mic_name}",
+			"-f", "dshow", "-i", f"audio={speaker_name}",
 			"-filter_complex", "[1:a][2:a]amix=inputs=2:duration=longest[a]",
 			"-map", "0:v", "-map", "[a]",
-			"-t", str(duration),                       # Recording duration
-			output_file
-		]
-
-	elif system == "Linux":
-		# Linux: Screen + PulseAudio
-		command = [
-			ffmpeg_exe,
-			"-y",
-			"-f", "x11grab", "-i", ":0.0",             # Screen
-			"-f", "pulse", "-i", "default",            # Default mic+speaker (can split if needed)
 			"-t", str(duration),
 			output_file
 		]
-
-	elif system == "Darwin":  # macOS
-		# macOS: AVFoundation (requires extra setup for speaker capture)
+	elif system == "Linux":
+		# PulseAudio: prompt for monitor source for speaker
+		if not speaker_name.endswith(".monitor"):
+			print("Tip: For system audio, select a PulseAudio monitor source (usually ends with '.monitor').")
 		command = [
 			ffmpeg_exe,
 			"-y",
-			"-f", "avfoundation", "-i", "1:0",         # Screen + mic device index
+			"-f", "x11grab",
+			"-framerate", "30",
+			"-i", ":0.0",
+			"-f", "pulse", "-i", mic_name,
+			"-f", "pulse", "-i", speaker_name,
+			"-filter_complex", "[1:a][2:a]amix=inputs=2:duration=longest[a]",
+			"-map", "0:v", "-map", "[a]",
+			"-t", str(duration),
+			output_file
+		]
+	elif system == "Darwin":  # macOS
+		# AVFoundation cannot record system audio natively
+		print("Note: macOS cannot record system audio without third-party tools (e.g. BlackHole, Soundflower, Loopback). Only microphone will be recorded.")
+		command = [
+			ffmpeg_exe,
+			"-y",
+			"-f", "avfoundation",
+			"-framerate", "30",
+			"-i", "1:0",  # 1: screen, 0: default audio input
 			"-t", str(duration),
 			output_file
 		]
@@ -311,4 +353,4 @@ def record_screen_audio(output_file="recording.mp4", duration=30):
 		print(f"Recording finished. Saved to: {output_file}")
 
 if __name__ == "__main__":
-	record_screen_audio(output_file="screen_audio_recording.mp4", duration=200)
+	record_screen_audio(output_file="screen_audio_recording.mp4", duration=2000)
